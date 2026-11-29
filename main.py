@@ -17,7 +17,6 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://codepractice.cn",
         "https://codepractice.cn",
         "http://localhost:5173",
     ],
@@ -51,8 +50,6 @@ def get_current_user(row: Token = Depends(get_token_row)):
 
 @app.post("/register", status_code=201)
 async def register(username: str = Form(), password: str = Form()):
-    if not username or not password:
-        raise HTTPException(status_code=400, detail="用户名和密码不能为空")
 
     db = Session()
     exists = db.query(User).filter(User.username == username).first()
@@ -107,6 +104,8 @@ async def generate(
     logo: UploadFile = File(default=None),
     user_id: int = Depends(get_current_user),
 ):
+    if not 16 <= width <= 2048:
+        raise HTTPException(status_code=400, detail="width 必须在 16-2048 之间")
     # 容错级别映射
     ec_map = {
         "L": qrcode.constants.ERROR_CORRECT_L,

@@ -1,0 +1,170 @@
+import os
+from datetime import datetime, timedelta
+from io import BytesIO
+
+import pytest
+from PIL import Image
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+TEST_DB = "test.db"
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    """每个测试都配一个全新数据库 + 测试客户端"""
+    # 1. 清掉旧库，建全新测试库（测试绝不碰真实 app.db）
+    if os.path.exists(TEST_DB):
+        os.remove(TEST_DB)
+    engine = create_engine(
+        f"sqlite:///{TEST_DB}",
+        connect_args={"check_same_thread": False},
+    )
+    from models import Base
+
+    Base.metadata.create_all(engine)
+    TestSession = sessionmaker(bind=engine)
+
+    # 2. 狸猫换太子：把 main.py 里的 Session 换成测试专用会话
+    import main
+
+    monkeypatch.setattr(main, "Session", TestSession)
+
+    # 3. 造一个不发网络、直接在内存里调接口的客户端
+    from fastapi.testclient import TestClient
+
+    yield TestClient(main.app)
+
+
+def register_and_login(client, username, password="secret123"):
+    """helper：注册并登录，返回令牌（扮演一个用户）"""
+    r = client.post("/register", data={"username": username, "password": password})
+    assert r.status_code == 201
+    r = client.post("/login", data={"username": username, "password": password})
+    assert r.status_code == 200
+    return r.json()["token"]
+
+
+def test_register_and_login(client):
+    # 注册成功：201
+    r = client.post("/register", data={"username": "alice", "password": "secret123"})
+    assert r.status_code == 201
+
+    # 重复注册：409
+    r = client.post("/register", data={"username": "alice", "password": "secret123"})
+    assert r.status_code == 409
+
+    # 密码错误：401，且不告诉你是哪一步错
+    r = client.post("/login", data={"username": "alice", "password": "wrong"})
+    assert r.status_code == 401
+    assert r.json()["detail"] == "用户名或密码错误"
+
+    # 登录成功：拿令牌
+    r = client.post("/login", data={"username": "alice", "password": "secret123"})
+    assert r.status_code == 200
+    assert len(r.json()["token"]) == 64
+
+
+FORM_HEADER = {"Content-Type": "application/x-www-form-urlencoded"}
+
+
+def test_empty_field_rejected(client):
+    """输入校验: 空串与缺字段, 一律框架层 422 拦下 (detail 是数组)"""
+    # 五种不完整表单: 三种空串 + 两种缺字段
+    for body in [
+        b"username=&password=",
+        b"username=&password=x",
+        b"username=alice&password=",
+        b"username=alice",  # 缺 password
+        b"password=x",  # 缺 username
+    ]:
+        r = client.post("/register", content=body, headers=FORM_HEADER)
+        assert r.status_code == 422
+        # 白屏事故的根: 422 时 detail 是数组, 前端必须只认字符串
+        assert isinstance(r.json()["detail"], list)
+
+
+def test_multi_user_isolation(client):
+    """本课核心: alice 的记录, bob 一个都看不到"""
+    alice = register_and_login(client, "alice")
+    bob = register_and_login(client, "bob")
+
+    # alice 生成一张二维码
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com"},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 200
+
+    # alice 看得见自己的记录
+    r = client.get("/history", headers={"Authorization": f"Bearer {alice}"})
+    assert r.status_code == 200
+    assert len(r.json()) == 1
+
+    # bob 看不见 alice 的记录 (多用户隔离)
+    r = client.get("/history", headers={"Authorization": f"Bearer {bob}"})
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_token_lifecycle(client):
+    alice = register_and_login(client, "alice")
+
+    # 假令牌: 401
+    r = client.get("/me", headers={"Authorization": "Bearer fake-token"})
+    assert r.status_code == 401
+
+    # 真令牌能用
+    r = client.get("/me", headers={"Authorization": f"Bearer {alice}"})
+    assert r.status_code == 200
+    assert r.json()["username"] == "alice"
+
+    # 登出后令牌立刻作废
+    r = client.post("/logout", headers={"Authorization": f"Bearer {alice}"})
+    assert r.status_code == 200
+    r = client.get("/me", headers={"Authorization": f"Bearer {alice}"})
+    assert r.status_code == 401
+
+
+def test_expired_token(client):
+    import main
+    from models import Token
+
+    alice = register_and_login(client, "alice")
+
+    # 直接把令牌倒拨成已过期 (测试专用手段: 绕过 7 天等待)
+    db = main.Session()  # 此时 main.Session 已被换成测试库会话
+    row = db.query(Token).filter(Token.token == alice).first()
+    row.expires_at = datetime.now() - timedelta(seconds=1)
+    db.commit()
+    db.close()
+
+    r = client.get("/me", headers={"Authorization": f"Bearer {alice}"})
+    assert r.status_code == 401
+    assert r.json()["detail"] == "登录已过期"
+
+
+def test_generate_width_exact(client):
+    """回归守卫: width 参数必须真正生效 (签名≠行为的教训写成测试)"""
+    alice = register_and_login(client, "alice")
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com", "width": "128"},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 200
+    img = Image.open(BytesIO(r.content))
+    assert img.size == (128, 128)
+
+
+def test_generate_width_range(client):
+    """后端法律: width 超范围必须 400, 不许巨型图片拖垮服务器"""
+    alice = register_and_login(client, "alice")
+    for bad in ["0", "-1", "99999"]:
+        r = client.post(
+            "/generate",
+            data={"url": "https://example.com", "width": bad},
+            headers={"Authorization": f"Bearer {alice}"},
+        )
+        assert r.status_code == 400
