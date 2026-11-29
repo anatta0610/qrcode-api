@@ -10,6 +10,13 @@ from fastapi import FastAPI, UploadFile, HTTPException, File, Form, Depends
 from models import Base, Session, engine, User, Token, History
 from datetime import datetime, timedelta
 
+# 登录失败锁定: 用户名 -> (连续失败次数, 锁定截止时间)
+# 教学版内存实现: 重启即清零, 多进程不共享; 生产环境换 Redis 或 slowapi
+login_attempts: dict[str, tuple[int, datetime]] = {}
+
+MAX_FAILED = 5  # 连续失败几次就锁定
+LOCK_MINUTES = 15  # 锁定时长
+
 Base.metadata.create_all(engine)  # 启动时确保表存在（防呆）
 
 app = FastAPI()
@@ -67,12 +74,30 @@ async def register(username: str = Form(), password: str = Form()):
 
 @app.post("/login")
 async def login(username: str = Form(), password: str = Form()):
+    now = datetime.now()
+    record = login_attempts.get(username)
+    if record and record[1] > now:
+        raise HTTPException(status_code=429, detail="尝试次数过多，请 15 分钟后再试")
+
     db = Session()
     user = db.query(User).filter(User.username == username).first()
     # 用户不存在 和 密码错误 返回同一句话：不告诉攻击者到底是哪一步错了
     if not user or not bcrypt.checkpw(password.encode(), user.password_hash.encode()):
         db.close()
+
+        # 不存在的用户也计数: 否则攻击者能用「是否被锁」探测账号存在性
+        count = record[0] if record else 0
+        count += 1
+        if count >= MAX_FAILED:
+            login_attempts[username] = (0, now + timedelta(minutes=LOCK_MINUTES))
+            raise HTTPException(
+                status_code=429, detail="尝试次数过多，请 15 分钟后再试"
+            )
+        login_attempts[username] = (count, now)
+
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    login_attempts.pop(username, None)  # 登录成功, 清零计数
 
     token = secrets.token_hex(32)  # 32 字节随机数 → 64 位十六进制
     db.add(

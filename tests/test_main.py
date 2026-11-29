@@ -28,6 +28,8 @@ def client(monkeypatch):
     # 2. 狸猫换太子：把 main.py 里的 Session 换成测试专用会话
     import main
 
+    main.login_attempts.clear()  # 模块级状态不跨测试泄漏
+
     monkeypatch.setattr(main, "Session", TestSession)
 
     # 3. 造一个不发网络、直接在内存里调接口的客户端
@@ -168,3 +170,21 @@ def test_generate_width_range(client):
             headers={"Authorization": f"Bearer {alice}"},
         )
         assert r.status_code == 400
+
+
+def test_login_lockout(client):
+    """连续失败 5 次触发锁定, 锁定期内连正确密码也拒绝"""
+    client.post("/register", data={"username": "alice", "password": "secret123"})
+
+    # 前 4 次失败: 照常 401
+    for _ in range(4):
+        r = client.post("/login", data={"username": "alice", "password": "wrong"})
+        assert r.status_code == 401
+
+    # 第 5 次失败: 触发锁定, 改回 429
+    r = client.post("/login", data={"username": "alice", "password": "wrong"})
+    assert r.status_code == 429
+
+    # 锁定期内正确密码也一样 429, 否则锁定形同虚设
+    r = client.post("/login", data={"username": "alice", "password": "secret123"})
+    assert r.status_code == 429
