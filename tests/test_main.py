@@ -188,3 +188,46 @@ def test_login_lockout(client):
     # 锁定期内正确密码也一样 429, 否则锁定形同虚设
     r = client.post("/login", data={"username": "alice", "password": "secret123"})
     assert r.status_code == 429
+
+
+def test_password_length(client):
+    """密码长度: 短于 8 或长于 72, 一律 422, bcrypt 截断不许发生"""
+    # 过短
+    r = client.post("/register", data={"username": "alice", "password": "short"})
+    assert r.status_code == 422
+    # 超长: 73 位密码必须拒绝, 而不是被静默截断成 72 位
+    r = client.post("/register", data={"username": "alice", "password": "a" * 73})
+    assert r.status_code == 422
+
+
+def test_url_length_limit(client):
+    """url 超 2048 字符: 框架层第一道锁 422"""
+    alice = register_and_login(client, "alice")
+    long_url = "https://example.com/" + "a" * 2100
+    r = client.post(
+        "/generate",
+        data={"url": long_url},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 422
+
+
+def test_qr_capacity_overflow(client):
+    """长度合法但超容量: 第二道锁 400, 不许 500"""
+    alice = register_and_login(client, "alice")
+    # 约 1520 字节: 长度合法 (2048 内), 但 H 级容量约 1273, 必然溢出
+    long_url = "https://example.com/" + "a" * 1500
+    r = client.post(
+        "/generate",
+        data={"url": long_url, "error_correction": "H"},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 400
+
+    # 对照组: 同一网址降到 L 级容量够, 必须成功, 证明守的是容量而不是长度
+    r = client.post(
+        "/generate",
+        data={"url": long_url, "error_correction": "L"},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 200

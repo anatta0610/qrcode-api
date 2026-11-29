@@ -56,7 +56,9 @@ def get_current_user(row: Token = Depends(get_token_row)):
 
 
 @app.post("/register", status_code=201)
-async def register(username: str = Form(), password: str = Form()):
+async def register(
+    username: str = Form(), password: str = Form(min_length=8, max_length=72)
+):
 
     db = Session()
     exists = db.query(User).filter(User.username == username).first()
@@ -121,7 +123,7 @@ def logout(row: Token = Depends(get_token_row)):
 
 @app.post("/generate")
 async def generate(
-    url: str = Form(),
+    url: str = Form(max_length=2048),  # 第一道锁: 框架层, 长度越界
     width: int = Form(default=256),
     error_correction: str = Form(default="H"),
     color_dark: str = Form(default="#000000"),
@@ -148,7 +150,15 @@ async def generate(
         border=2,
     )
     qr.add_data(url)
-    qr.make(fit=True)
+
+    try:
+        qr.make(fit=True)
+    except ValueError:
+        # 容量守门: 内容装不下时库抛 ValueError (fit 算出版本 41, 超上限 40)
+        raise HTTPException(
+            status_code=400,
+            detail="内容超出二维码容量，请缩短网址或降低容错级别",
+        )
 
     img = qr.make_image(
         fill_color=color_dark,
