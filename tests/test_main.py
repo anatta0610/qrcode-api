@@ -38,7 +38,7 @@ def client(monkeypatch):
     yield TestClient(main.app)
 
 
-def register_and_login(client, username, password="secret123"):
+def _register_and_login(client, username, password="secret123"):
     """helper：注册并登录，返回令牌（扮演一个用户）"""
     r = client.post("/register", data={"username": username, "password": password})
     assert r.status_code == 201
@@ -88,8 +88,8 @@ def test_empty_field_rejected(client):
 
 def test_multi_user_isolation(client):
     """本课核心: alice 的记录, bob 一个都看不到"""
-    alice = register_and_login(client, "alice")
-    bob = register_and_login(client, "bob")
+    alice = _register_and_login(client, "alice")
+    bob = _register_and_login(client, "bob")
 
     # alice 生成一张二维码
     r = client.post(
@@ -111,7 +111,7 @@ def test_multi_user_isolation(client):
 
 
 def test_token_lifecycle(client):
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
 
     # 假令牌: 401
     r = client.get("/me", headers={"Authorization": "Bearer fake-token"})
@@ -133,7 +133,7 @@ def test_expired_token(client):
     import main
     from models import Token
 
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
 
     # 直接把令牌倒拨成已过期 (测试专用手段: 绕过 7 天等待)
     db = main.Session()  # 此时 main.Session 已被换成测试库会话
@@ -149,7 +149,7 @@ def test_expired_token(client):
 
 def test_generate_width_exact(client):
     """回归守卫: width 参数必须真正生效 (签名≠行为的教训写成测试)"""
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
     r = client.post(
         "/generate",
         data={"url": "https://example.com", "width": "128"},
@@ -162,7 +162,7 @@ def test_generate_width_exact(client):
 
 def test_generate_width_range(client):
     """后端法律: width 超范围必须 400, 不许巨型图片拖垮服务器"""
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
     for bad in ["0", "-1", "99999"]:
         r = client.post(
             "/generate",
@@ -202,7 +202,7 @@ def test_password_length(client):
 
 def test_url_length_limit(client):
     """url 超 2048 字符: 框架层第一道锁 422"""
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
     long_url = "https://example.com/" + "a" * 2100
     r = client.post(
         "/generate",
@@ -214,7 +214,7 @@ def test_url_length_limit(client):
 
 def test_qr_capacity_overflow(client):
     """长度合法但超容量: 第二道锁 400, 不许 500"""
-    alice = register_and_login(client, "alice")
+    alice = _register_and_login(client, "alice")
     # 约 1520 字节: 长度合法 (2048 内), 但 H 级容量约 1273, 必然溢出
     long_url = "https://example.com/" + "a" * 1500
     r = client.post(
@@ -231,3 +231,59 @@ def test_qr_capacity_overflow(client):
         headers={"Authorization": f"Bearer {alice}"},
     )
     assert r.status_code == 200
+
+
+def _png_bytes(size=(64, 64)):
+    """helper: 造一张内存 PNG 字节"""
+    img = Image.new("RGBA", size, (255, 0, 0, 255))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_logo_ok(client):
+    """回归守卫: 合法 logo 照常工作"""
+    alice = _register_and_login(client, "alice")
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com"},
+        files={"logo": ("logo.png", _png_bytes(), "image/png")},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 200
+
+
+def test_logo_not_image(client):
+    """伪装文件: 文本文件说自己是 png 也不行, 必须 400"""
+    alice = _register_and_login(client, "alice")
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com"},
+        files={"logo": ("evil.png", b"not an image at all", "image/png")},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 400
+
+
+def test_logo_too_big(client):
+    """超过 2MB 拒绝, 不要求它是真图片 (第一道检先拦)"""
+    alice = _register_and_login(client, "alice")
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com"},
+        files={"logo": ("big.png", b"x" * (2 * 1024 * 1024 + 1), "image/png")},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 400
+
+
+def test_logo_too_large_dimensions(client):
+    """合法 PNG 但 3000x3000 超尺寸上限, 必须 400"""
+    alice = _register_and_login(client, "alice")
+    r = client.post(
+        "/generate",
+        data={"url": "https://example.com"},
+        files={"logo": ("big.png", _png_bytes(size=(3000, 3000)), "image/png")},
+        headers={"Authorization": f"Bearer {alice}"},
+    )
+    assert r.status_code == 400

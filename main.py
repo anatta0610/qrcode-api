@@ -17,6 +17,9 @@ login_attempts: dict[str, tuple[int, datetime]] = {}
 MAX_FAILED = 5  # 连续失败几次就锁定
 LOCK_MINUTES = 15  # 锁定时长
 
+MAX_LOGO_BYTES = 2 * 1024 * 1024  # logo 大小上限: 2MB
+MAX_LOGO_PIXELS = 2048  # logo 最长边上限: 超大图也会被缩到约 410px, 纯浪费
+
 Base.metadata.create_all(engine)  # 启动时确保表存在（防呆）
 
 app = FastAPI()
@@ -169,25 +172,36 @@ async def generate(
     # NEAREST（最近邻）保持黑白格边缘锐利；默认插值会把格子糊掉、影响扫码
     img = img.resize((width, width), Image.NEAREST)
 
-    # 处理 Logo
+    # Logo 安检三道: 大小 -> 真实性 -> 格式与尺寸
+    logo_img = None
     if logo:
+
+        # 只读到上限多 1 字节: 全读完再验大小, 等于请进屋再量尺寸
+        content = await logo.read(MAX_LOGO_BYTES + 1)
+        if len(content) > MAX_LOGO_BYTES:
+            raise HTTPException(status_code=400, detail="logo 文件不能超过 2MB")
         try:
-            logo_img = Image.open(logo.file).convert("RGBA")
-            qr_size = min(img.size)
-            logo_size = int(qr_size * 0.2)
-            logo_img = logo_img.resize((logo_size, logo_size))
-
-            # 白色底板
-            pad = int(logo_size * 0.1)
-            bg = Image.new(
-                "RGBA", (logo_size + pad * 2, logo_size + pad * 2), "#ffffff"
-            )
-
-            pos = ((qr_size - logo_size) // 2, (qr_size - logo_size) // 2)
-            img.paste(bg, (pos[0] - pad, pos[1] - pad), bg)
-            img.paste(logo_img, pos, logo_img)
+            logo_img = Image.open(BytesIO(content))
+            logo_img.load()  # open 是懒加载, load 才真正解码, 假图片在这里现形
         except Exception:
-            pass
+            raise HTTPException(status_code=400, detail="logo 必须是有效的图片文件")
+        if logo_img.format not in {"PNG", "JPEG", "GIF", "WEBP"}:
+            raise HTTPException(status_code=400, detail="logo 只支持 PNG/JPEG/GIF/WEBP")
+        if max(logo_img.size) > MAX_LOGO_PIXELS:
+            raise HTTPException(status_code=400, detail="logo 尺寸过大")
+
+        logo_img = logo_img.convert("RGBA")
+        qr_size = min(img.size)
+        logo_size = int(qr_size * 0.2)
+        logo_img = logo_img.resize((logo_size, logo_size))
+
+        # 白色底板
+        pad = int(logo_size * 0.1)
+        bg = Image.new("RGBA", (logo_size + pad * 2, logo_size + pad * 2), "#ffffff")
+
+        pos = ((qr_size - logo_size) // 2, (qr_size - logo_size) // 2)
+        img.paste(bg, (pos[0] - pad, pos[1] - pad), bg)
+        img.paste(logo_img, pos, logo_img)
 
     # 输出图片
     buf = BytesIO()
