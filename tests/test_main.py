@@ -137,7 +137,7 @@ def test_expired_token(client):
 
     # 直接把令牌倒拨成已过期 (测试专用手段: 绕过 7 天等待)
     db = main.Session()  # 此时 main.Session 已被换成测试库会话
-    row = db.query(Token).filter(Token.token == alice).first()
+    row = db.query(Token).filter(Token.token == main._hash_token(alice)).first()
     row.expires_at = datetime.now() - timedelta(seconds=1)
     db.commit()
     db.close()
@@ -287,3 +287,24 @@ def test_logo_too_large_dimensions(client):
         headers={"Authorization": f"Bearer {alice}"},
     )
     assert r.status_code == 400
+
+
+def test_token_stored_hashed(client):
+    """令牌永不明文落库: 拖库者拿到的必须是无法直接用的哈希"""
+    import hashlib
+    import main
+    from models import Token
+
+    alice = _register_and_login(client, "alice")
+
+    db = main.Session()
+    # 按 SHA-256 指纹查得到这一行, 说明库里存的就是哈希
+    row = (
+        db.query(Token)
+        .filter(Token.token == hashlib.sha256(alice.encode()).hexdigest())
+        .first()
+    )
+    db.close()
+
+    assert row is not None  # 哈希指纹能对上
+    assert row.token != alice  # 且库里绝不存在明文 token

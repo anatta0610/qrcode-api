@@ -9,6 +9,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi import FastAPI, UploadFile, HTTPException, File, Form, Depends
 from models import Base, Session, engine, User, Token, History
 from datetime import datetime, timedelta
+import hashlib
 
 # 登录失败锁定: 用户名 -> (连续失败次数, 锁定截止时间)
 # 教学版内存实现: 重启即清零, 多进程不共享; 生产环境换 Redis 或 slowapi
@@ -38,6 +39,11 @@ app.add_middleware(
 security = HTTPBearer(auto_error=False)
 
 
+def _hash_token(token: str) -> str:
+    """token 落库前哈希: 拖库者拿到的是无法直接用的指纹"""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def get_token_row(
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ):
@@ -45,7 +51,11 @@ def get_token_row(
     if not credentials:
         raise HTTPException(status_code=401, detail="未登录")
     db = Session()
-    row = db.query(Token).filter(Token.token == credentials.credentials).first()
+    row = (
+        db.query(Token)
+        .filter(Token.token == _hash_token(credentials.credentials))
+        .first()
+    )
     db.close()
     if not row:
         raise HTTPException(status_code=401, detail="未登录")
@@ -107,7 +117,9 @@ async def login(username: str = Form(), password: str = Form()):
     token = secrets.token_hex(32)  # 32 字节随机数 → 64 位十六进制
     db.add(
         Token(
-            token=token, user_id=user.id, expires_at=datetime.now() + timedelta(days=7)
+            token=_hash_token(token),
+            user_id=user.id,
+            expires_at=datetime.now() + timedelta(days=7),
         )
     )
     db.commit()
