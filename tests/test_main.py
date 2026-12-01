@@ -308,3 +308,43 @@ def test_token_stored_hashed(client):
 
     assert row is not None  # 哈希指纹能对上
     assert row.token != alice  # 且库里绝不存在明文 token
+
+
+def test_cors_methods_tightened(client):
+    """收窄证据: 预检响应只允许实际用到的两个方法"""
+    r = client.options(
+        "/login",
+        headers={
+            "Origin": "https://codepractice.cn",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == "https://codepractice.cn"
+    allow = {m.strip() for m in r.headers["access-control-allow-methods"].split(",")}
+    assert allow == {"GET", "POST"}
+
+
+def test_cors_unknown_origin_rejected(client):
+    """未知来源的预检: 响应不带放行头, 浏览器会替我们拦下"""
+    r = client.options(
+        "/login",
+        headers={
+            "Origin": "https://evil.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_login_failure_logged(client, caplog):
+    """失败必须留痕; 密码绝不许进日志"""
+    import logging
+
+    client.post("/register", data={"username": "alice", "password": "secret123"})
+    with caplog.at_level(logging.WARNING, logger="qrcode-api"):
+        client.post("/login", data={"username": "alice", "password": "wrong"})
+
+    assert any("登录失败" in r.message for r in caplog.records)
+    # 日志一旦泄露, 记下密码等于制造新的泄密源
+    assert all("wrong" not in r.message for r in caplog.records)

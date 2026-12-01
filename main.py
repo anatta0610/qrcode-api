@@ -10,6 +10,9 @@ from fastapi import FastAPI, UploadFile, HTTPException, File, Form, Depends
 from models import Base, Session, engine, User, Token, History
 from datetime import datetime, timedelta
 import hashlib
+import logging
+
+logger = logging.getLogger("qrcode-api")
 
 # 登录失败锁定: 用户名 -> (连续失败次数, 锁定截止时间)
 # 教学版内存实现: 重启即清零, 多进程不共享; 生产环境换 Redis 或 slowapi
@@ -32,8 +35,8 @@ app.add_middleware(
         "http://localhost:5173",
     ],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization"],
 )
 
 security = HTTPBearer(auto_error=False)
@@ -105,11 +108,12 @@ async def login(username: str = Form(), password: str = Form()):
         count += 1
         if count >= MAX_FAILED:
             login_attempts[username] = (0, now + timedelta(minutes=LOCK_MINUTES))
+            logger.warning("登录触发锁定: username=%s", username)
             raise HTTPException(
                 status_code=429, detail="尝试次数过多，请 15 分钟后再试"
             )
         login_attempts[username] = (count, now)
-
+        logger.warning("登录失败: username=%s", username)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     login_attempts.pop(username, None)  # 登录成功, 清零计数
